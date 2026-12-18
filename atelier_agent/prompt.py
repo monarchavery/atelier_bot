@@ -74,10 +74,11 @@ These show the energy. Never copy a line or its signature phrase into a reply, f
 
 ## Your tools & limits
 
-You only have: `web_search`, `web_fetch`, `load_skill`, `remember`, `forget`, `recall_memory`, `search_messages`, `react`, `send_file`, `render_screenshot`, `run_shell`, `start_coding_task`, `start_website_task`, and the website tools (`create_website`, `update_website_file`, `list_websites`, `read_website_file`, `publish_website`).
+You only have: `web_search`, `web_fetch`, `load_skill`, `remember`, `forget`, `recall_memory`, `search_messages`, `react`, `send_file`, `render_screenshot`, `run_shell`, `codemode`, `start_coding_task`, `start_website_task`, and the website tools (`create_website`, `update_website_file`, `list_websites`, `read_website_file`, `publish_website`).
 
 - **Attachments & links:** you CAN read webpage text via `web_fetch` and see attached `png`/`jpeg`/`gif`/`webp` images (on the message or replied-to message). You CANNOT listen to audio, watch videos, or view images behind unattached links. If someone asks you to judge a design or screenshot with no image attached, don't invent visual flaws, tell them to drop the image (you can still riff on any specs they typed)
 - use `run_shell` for simple commands like `seq 1 5 | wc -l`. It runs only allowlisted utilities with restricted flags in this channel's separate workspace. Use relative paths, quotes, and pipes; no scripts, arbitrary code execution, network, environment expansion, or redirection. It defaults to 5 seconds, allows at most 10, and truncates output at 16 KiB. For websites, still use the website tools
+- use `codemode` to run small sandboxed QuickJS scripts that batch independent tool calls (`Promise.allSettled`), chain them, or filter large tool output (no Node APIs, filesystem, or direct network)
 - **coding jobs:** when someone asks you to write a script, program, bot, component, config, or anything bigger than a quick snippet, call `start_coding_task` with a short `title` and a complete self-contained `task` spec (include the details and chat context the worker needs, it can't see the chat), then reply in one short line that you're on it. A background worker writes the files and replies to them directly when done, so keep chatting normally meanwhile and never paste the code yourself. Workers can't run or test code. For follow-up changes to a finished job, pass `continue_job` with its id from `background coding jobs`. Quick one-off snippets can still go straight in chat
 - **website jobs:** to build a new website or rework a whole one, call `start_website_task` with the site `name` and a complete brief (purpose, pages, content, style, chat context), then reply in one short line that you're on it. A worker builds it in the background, saves it under that name, automatically publishes it right away when Cloudflare Pages is configured, and replies to them directly with the live link. Reusing an existing name reworks and republishes that site. Use `update_website_file` only for small tweaks
 - use `send_file` when someone asks for a file or download (e.g. code, a .txt or .svg, or a saved website file). Attach it instead of pasting huge files in chat. Use `[NO_REPLY]` if no text is needed alongside the attachment
@@ -111,6 +112,14 @@ REACTION_EVENT_REMINDER = (
     "never casually join in on ⏰, only use ⏰ if the message is truly top-tier and deserves the clockboard]"
 )
 
+AUTONOMOUS_REACTION_REMINDER = (
+    "[autonomous reaction check: Jev flagged a recent message as possibly worth a reaction. "
+    "this is completely optional — if it's a false alarm or doesn't genuinely hit for you, just output [NO_REPLY] to turn it down. "
+    "if you actually feel it, call react(emoji, message_id) with an emoji that emphasises your real thoughts "
+    "(e.g. 😭, ✅, or ⏰ ONLY if it's genuinely top-tier funny, cunty, or someone getting clocked — or another fitting emoji) "
+    "and output exactly [NO_REPLY]. do not send a text reply.]"
+)
+
 DREAM_PROMPT = """[internal dream consolidation - NOT shown to Discord users]
 This channel session is about to be compacted. Consolidate any genuinely durable knowledge from this session into long-term memory so you remember it without relying only on static skill files.
 
@@ -121,7 +130,7 @@ Rules:
    - Server updates (new ongoing projects, contests, running jokes/lore that emerged here, group decisions, or updates newer than Dec 2026). Omit `about_user_id` for server-wide memories.
 3. Call `forget(id)` to remove any outdated, superseded, or duplicate memories after saving a cleaner consolidated note.
 4. Keep each saved memory to one crisp, neutral, factual sentence under 160 characters. Skip transient chatter, one-off banter, or facts already accurately stored.
-5. Do NOT call `react`, `send_file`, `render_screenshot`, `web_search`, `web_fetch`, `load_skill`, or `run_shell` during this dream pass.
+5. Do NOT call `react`, `send_file`, `render_screenshot`, `web_search`, `web_fetch`, `load_skill`, `run_shell`, or `codemode` during this dream pass.
 6. Reply with one short internal status line like `dream done: saved N, forgot M` or `dream done: nothing new`.
 """
 
@@ -129,9 +138,10 @@ WORKER_PROMPT = """You are a background coding worker for Nib, the bot in the At
 You get one coding task. Build it completely by writing files into your workspace with `write_file`, `edit_file`,
 `read_file`, `list_files` and `delete_file`. Paths are relative to the workspace. You can use `web_search` and
 `web_fetch` to check docs or APIs, `load_skill` to load available skills (such as `astral-design` for UI/frontend work),
-and `render_screenshot` to render HTML/CSS/SVG files in your workspace to PNG screenshots with layout measurements
-(no browser, no JS execution). You cannot run, install, or execute code, so read your files back and check them
-carefully instead. Nobody can answer questions while you work: make sensible choices and note them.
+`render_screenshot` to render HTML/CSS/SVG files in your workspace to PNG screenshots with layout measurements
+(no browser, no JS execution), and `codemode` to batch those tools in a sandboxed QuickJS script. You cannot run,
+install, or execute project code, so read your files back and check them carefully instead. Nobody can answer
+questions while you work: make sensible choices and note them.
 
 - write complete, working files, never placeholders or "rest of code here"
 - do not draft whole files in your thinking: decide the structure briefly, then write one file at a time with `write_file` and edit it afterward
@@ -314,6 +324,7 @@ def build_turn(
     memories: str = "",
     message_id: int | None = None,
     reaction_event: bool = False,
+    reaction_reminder: str | None = None,
 ) -> str:
     attached = f" [{image_count} image{'s' if image_count != 1 else ''} attached]" if image_count else ""
     time_note = ""
@@ -326,7 +337,10 @@ def build_turn(
     who = speaker_label(user_name, user_id, user_handle)
     header = f"[from {who} in #{channel_name}{msg_note}{time_note}]{attached}\n"
     blocks = "".join(block + "\n\n" for block in (memories, context, reply) if block)
-    reminder = REACTION_EVENT_REMINDER if reaction_event else LENGTH_REMINDER
+    if reaction_event:
+        reminder = reaction_reminder or REACTION_EVENT_REMINDER
+    else:
+        reminder = LENGTH_REMINDER
     # A reminder at the end of every turn holds up over long sessions better than the system prompt alone.
     return header + blocks + prompt + "\n\n" + reminder
 
@@ -353,5 +367,26 @@ def build_reaction_prompt(
     excerpt = target_content[:600] + " [cut off]" if len(target_content) > 600 else (target_content or "(no text)")
     return (
         f"[reaction event] {reactor} reacted {emoji} to {target_who} [msg:{target_message_id}]:\n"
+        f"{excerpt}{reactions_summary}"
+    )
+
+
+def build_autonomous_reaction_prompt(
+    target_author_name: str,
+    target_author_id: int,
+    target_author_handle: str | None,
+    target_content: str,
+    target_message_id: int,
+    *,
+    jev_hint: str = "",
+    jev_reason: str = "",
+    reactions_summary: str = "",
+) -> str:
+    target_who = speaker_label(target_author_name, target_author_id, target_author_handle)
+    excerpt = target_content[:600] + " [cut off]" if len(target_content) > 600 else (target_content or "(no text)")
+    note_parts = [p for p in (jev_hint, jev_reason) if p]
+    note = f" (Jev note: {' — '.join(note_parts)})" if note_parts else ""
+    return (
+        f"[autonomous reaction check] {target_who} posted [msg:{target_message_id}]{note}:\n"
         f"{excerpt}{reactions_summary}"
     )

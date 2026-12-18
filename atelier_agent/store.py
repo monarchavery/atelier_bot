@@ -123,6 +123,21 @@ CREATE TABLE IF NOT EXISTS agent_admins (
   added_by INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jev_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL,
+  batch_size INTEGER NOT NULL,
+  candidate_message_id INTEGER,
+  hint TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  confidence REAL NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL DEFAULT 'skip',
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jev_log_created ON jev_log(created_at);
 """
 
 # External-content FTS5 tables need these to stay in sync with their source table.
@@ -344,6 +359,40 @@ class Store:
                 (guild_id,),
             ).fetchone()
         return int(row[0]) if row else None
+
+    def indexed_channel_ids(self, guild_id: int) -> list[int]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT DISTINCT channel_id FROM messages WHERE guild_id=?"
+                " UNION SELECT DISTINCT channel_id FROM message_reactions WHERE guild_id=?"
+                " UNION SELECT DISTINCT channel_id FROM channel_state",
+                (guild_id, guild_id),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def purge_channels(self, channel_ids: Iterable[int]) -> int:
+        ids = list(dict.fromkeys(int(cid) for cid in channel_ids))
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock, self._db:
+            self._db.execute(
+                f"DELETE FROM message_reactions WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+            self._db.execute(
+                f"DELETE FROM jev_log WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+            cur = self._db.execute(
+                f"DELETE FROM messages WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+            self._db.execute(
+                f"DELETE FROM channel_state WHERE channel_id IN ({placeholders})",
+                ids,
+            )
+        return cur.rowcount
 
     def last_seen(self, channel_id: int) -> int:
         with self._lock:
@@ -741,6 +790,65 @@ class Store:
             for r in rows
         ]
         return "".join(line + "\n" for line in lines).encode("utf-8")
+
+    def record_jev_check(
+        self,
+        guild_id: int,
+        channel_id: int,
+        batch_size: int,
+        *,
+        candidate_message_id: int | None = None,
+        hint: str = "",
+        reason: str = "",
+        confidence: float = 0.0,
+        outcome: str = "skip",
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        created_at: int | None = None,
+    ) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO jev_log(guild_id, channel_id, batch_size, candidate_message_id, hint, reason,"
+                " confidence, outcome, prompt_tokens, completion_tokens, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    guild_id,
+                    channel_id,
+                    batch_size,
+                    candidate_message_id,
+                    hint[:40],
+                    reason[:120],
+                    float(confidence),
+                    outcome[:24],
+                    int(prompt_tokens),
+                    int(completion_tokens),
+                    int(time.time() if created_at is None else created_at),
+                ),
+            )
+
+    def jev_daily_stats(self, since_ts: int | None = None) -> dict[str, int]:
+        cutoff = int(time.time()) - 86400 if since_ts is None else int(since_ts)
+        with self._lock:
+            row = self._db.execute(
+                "SELECT count(*),"
+                " sum(CASE WHEN candidate_message_id IS NOT NULL THEN 1 ELSE 0 END),"
+                " sum(CASE WHEN outcome='reacted' THEN 1 ELSE 0 END),"
+                " sum(CASE WHEN outcome='vetoed' THEN 1 ELSE 0 END),"
+                " sum(CASE WHEN outcome='shadow' THEN 1 ELSE 0 END),"
+                " sum(prompt_tokens),"
+                " sum(completion_tokens)"
+                " FROM jev_log WHERE created_at >= ?",
+                (cutoff,),
+            ).fetchone()
+        return {
+            "calls": int(row[0] or 0),
+            "candidates": int(row[1] or 0),
+            "reacted": int(row[2] or 0),
+            "vetoed": int(row[3] or 0),
+            "shadow": int(row[4] or 0),
+            "prompt_tokens": int(row[5] or 0),
+            "completion_tokens": int(row[6] or 0),
+        }
 
     def stats(self) -> dict[str, int]:
         with self._lock:

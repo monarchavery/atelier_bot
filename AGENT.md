@@ -3,7 +3,7 @@
 Nib is a bring-your-own-key chatbot for the Atelier friend group, added to the existing py-cord bot.
 The Discord side is Python; each channel gets a private `pi --mode rpc` child process from
 [punch-bot/core](https://github.com/punch-bot/core) (`@punch-bot/cli` 1.5.3, `--thinking low`). The model only has
-`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
+`web_search`, `web_fetch`, `load_skill`, `react`, server memory (`remember`, `forget`, `recall_memory`, `search_messages`), `send_file`, `render_screenshot`, `run_shell`, `codemode` (sandboxed QuickJS tool batching), `start_coding_task` and `start_website_task` (background jobs, below), and the website tools below.
 No general filesystem or code execution access. It can read images, sees reactions and the message being replied to, and can react to messages.
 
 ## Setup
@@ -34,7 +34,8 @@ No general filesystem or code execution access. It can read images, sees reactio
 `/agentadmin` (ephemeral, owner + delegated Nib admins):
 
 - `provider name:...` / `model name:...` / `apikey` / `exakey` (optional: search works keyless via Exa's MCP endpoint, a key only raises rate limits)
-- `status` (provider, model, key tail, exa key, admin count, stats including dreams & reactions)
+- `status` (provider, model, key tail, exa key, jev status & 24h stats, admin count, stats including dreams & reactions)
+- `jev` (configure TypeSafe's Jev System One reaction spotter: API key, model, mode `on`/`shadow`/`off`, daily call limit, base URL)
 - `skills` (installed skills)
 - `dream [channel:...] [compact:...]` (run a silent memory-consolidation dream pass now, optionally compacting afterward)
 - `reset channel:...` (fresh session for a channel)
@@ -76,10 +77,11 @@ Anything nested or bigger goes as one zip, within 8 MiB. Nib hears about the fin
 so a follow-up ("add X to that") can pass `continue_job` and start from the earlier job's files.
 
 - Workers write files only: `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, plus `web_search`,
-  `web_fetch`, `load_skill`, and `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`).
-  They cannot run, install, or execute code, and every path stays inside the job's workspace,
+  `web_fetch`, `load_skill`, `render_screenshot` (browserless static HTML/CSS/SVG screenshots + layout measurements via `blitz-py`),
+  and `codemode` (sandboxed QuickJS tool batching).
+  They cannot run, install, or execute project code, and every path stays inside the job's workspace,
   `<data_dir>/jobs/<id>/work` (max 200 files, 1 MiB each, 20 MiB total).
-- At most 5 jobs run at once, one per turn, each up to 20 minutes.
+- At most 5 jobs run at once, one per turn, each up to 30 minutes.
 - `/agent jobs` lists running jobs. `/agent canceljob id:...` cancels one (the requester or a Nib admin).
 - A bot restart can't resume a running job, so the bot replies to the requester that it was cut off.
 
@@ -130,9 +132,9 @@ inside skill folders, nothing else on disk.
 
 ## Privacy model
 
-- Opt-in by use. Only members who used the agent have their messages stored.
+- Opt-in by use. Only members who used the agent have their messages stored, and only in public channels (where `@everyone` has View Channel and Read Message History; private channels and private threads are never indexed, and any previously stored rows for channels that are non-public or become private are purged automatically). Memory saving (`remember`) and dreaming are also disabled in private channels so private context cannot leak into shared server memory.
 - Opting out deletes that member's stored messages, memories, reactions, timezone, and summon words, and blocks further use.
 - All data stays local in `data/atelier.sqlite` (gitignored). Nothing is sent anywhere except the
   configured model provider, Exa when `web_search` is used, and the target host when `web_fetch` fetches a public URL.
 - **Dreaming & compaction:** Before a channel session compacts at ~100k context tokens (or via `/agentadmin dream`), the agent runs a silent dream turn to deduplicate and consolidate durable member/server facts into SQLite `memories`, then compacts with Atelier-focused instructions. Relevant consolidated memories are automatically surfaced in background turn context so the agent doesn't rely solely on static skill files.
-- **Reactions & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files.
+- **Reactions, Jev & clockboard (`⏰`):** Opted-in members' reactions are tracked and shown in turn context; the agent can react via `react` (reserving `⏰` sparingly for top-tier clockboard messages), can join in on other members' reactions without replying in chat (with per-channel cooldown, ignoring reactions on its own messages), and uses `[NO_REPLY]` to suppress reply text while still applying queued reactions and, on regular turns, delivering queued files. When TypeSafe's Jev is configured (`/agentadmin jev` or `TYPESAFE_API_KEY` / `JEV_*` env vars), Jev evaluates small truncated batches of opted-in public messages via `POST /v1/systemone` (`noul` + `choice` questions) and nominates standout candidates to Nib's stateless overflow reaction lane; Nib picks an emoji reflecting its own thoughts or outputs `[NO_REPLY]` to turn down false alarms.
